@@ -1,0 +1,15 @@
+<?php
+
+namespace {{ namespace }};
+
+use {{ cacheManagerClass }};
+use {{ coreNamespace }}\{{ coreClass }};
+use {{ interfaceNamespace }}\{{ interface }};
+use {{ keysNamespace }}\{{ keysEnum }};
+
+class {{ class }} implements {{ interface }}
+{
+    public function __construct(private {{ coreClass }} $repository) {}
+
+{{ methods }}
+}

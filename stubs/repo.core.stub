@@ -1,0 +1,11 @@
+<?php
+
+namespace {{ namespace }};
+
+use {{ modelNamespace }}\{{ model }};
+use {{ interfaceNamespace }}\{{ interface }};
+
+class {{ class }} implements {{ interface }}
+{
+{{ methods }}
+}
