@@ -1,4 +1,4 @@
-# Laravel Cach Repos
+# Laravel Cache Repos
 
 Typed cache manager, safe Eloquent model snapshot serializer, cache-key enum convention, and `make:repo` scaffolding for the **Interface -> Core Repository -> Cached Decorator** pattern in Laravel.
 
