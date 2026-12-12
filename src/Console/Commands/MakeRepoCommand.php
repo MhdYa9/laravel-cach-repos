@@ -2,11 +2,13 @@
 
 namespace MhdYa9\LaravelCachRepos\Console\Commands;
 
+use Composer\Autoload\ClassLoader;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Str;
 use MhdYa9\LaravelCachRepos\Support\CacheManager;
 use MhdYa9\LaravelCachRepos\Support\InterfaceParser;
+use ReflectionClass;
 use RuntimeException;
 
 /**
@@ -219,7 +221,7 @@ class MakeRepoCommand extends Command
             return false;
         }
 
-        $methods = $this->parser->parseInterface(File::get($file));
+        $methods = $this->interfaceMethods($file, $interfaceName);
 
         $this->refreshCoreRepo($methods);
         $this->refreshCachedDecorator($methods);
@@ -325,7 +327,7 @@ class MakeRepoCommand extends Command
             return $this->indent('// TODO: implement interface methods', 1);
         }
 
-        $methods = $this->parser->parseInterface(File::get($file));
+        $methods = $this->interfaceMethods($file, $interfaceName);
         $blocks = array_map(
             fn (array $method): string => $this->renderCoreMethod($method['signature']),
             $methods
@@ -344,13 +346,82 @@ class MakeRepoCommand extends Command
             return $this->indent('// TODO: implement cached methods', 1);
         }
 
-        $methods = $this->parser->parseInterface(File::get($file));
+        $methods = $this->interfaceMethods($file, $interfaceName);
         $blocks = array_map(
             fn (array $method): string => $this->renderCachedMethod($method),
             $methods
         );
 
         return implode("\n\n", $blocks);
+    }
+
+    /**
+     * @return list<array{name: string, signature: string, callArguments: string, closureUses: string, paramNames: list<string>, returnsVoid: bool, returnsByRef: bool, isStatic: bool}>
+     */
+    private function interfaceMethods(string $file, string $interfaceName): array
+    {
+        $namespace = $this->configuredNamespace('interfaces', 'App\Repositories\Interfaces');
+
+        return $this->parser->parseHierarchy(
+            File::get($file),
+            $namespace.'\\'.$interfaceName,
+            fn (string $parent): ?string => $this->readInterfaceSource($parent, $namespace.'\\'),
+        );
+    }
+
+    private function readInterfaceSource(string $interface, string $namespacePrefix): ?string
+    {
+        if (str_starts_with(strtolower($interface), strtolower($namespacePrefix))) {
+            $relativePath = str_replace('\\', '/', substr($interface, strlen($namespacePrefix)));
+            $path = $this->targetPath('interfaces', $relativePath.'.php');
+            if (File::isFile($path)) {
+                return File::get($path);
+            }
+        }
+
+        foreach (ClassLoader::getRegisteredLoaders() as $loader) {
+            $path = $loader->findFile($interface);
+            if ($path !== false) {
+                return File::get($path);
+            }
+        }
+
+        if (interface_exists($interface, false)) {
+            $reflection = new ReflectionClass($interface);
+            $path = $reflection->getFileName();
+
+            return $path === false
+                ? $this->internalInterfaceSource($reflection)
+                : File::get($path);
+        }
+
+        return null;
+    }
+
+    /** @param ReflectionClass<object> $interface */
+    private function internalInterfaceSource(ReflectionClass $interface): string
+    {
+        $methods = [];
+        foreach ($interface->getMethods() as $method) {
+            $parameters = [];
+            foreach ($method->getParameters() as $parameter) {
+                $type = $parameter->hasType() ? $parameter->getType().' ' : '';
+                $reference = $parameter->isPassedByReference() ? '&' : '';
+                $variadic = $parameter->isVariadic() ? '...' : '';
+                $default = $parameter->isDefaultValueAvailable() ? ' = '.var_export($parameter->getDefaultValue(), true) : '';
+                $parameters[] = $type.$reference.$variadic.'$'.$parameter->getName().$default;
+            }
+
+            $static = $method->isStatic() ? 'static ' : '';
+            $reference = $method->returnsReference() ? '&' : '';
+            $returnType = $method->getReturnType() ?? $method->getTentativeReturnType();
+            $return = $returnType === null ? '' : ': '.$returnType;
+            $methods[] = 'public '.$static.'function '.$reference.$method->getName().'('.implode(', ', $parameters).')'.$return.';';
+        }
+
+        $namespace = $interface->inNamespace() ? 'namespace '.$interface->getNamespaceName().'; ' : '';
+
+        return '<?php '.$namespace.'interface '.$interface->getShortName().' { '.implode(' ', $methods).' }';
     }
 
     private function renderCoreMethod(string $signature): string
@@ -375,6 +446,15 @@ PHP;
         $coreClass = "{$this->plural}Repository";
         $target = $method['isStatic'] ? "{$coreClass}::{$name}" : "\$this->repository->{$name}";
 
+        if ($method['returnsByRef']) {
+            return <<<PHP
+    {$signature}
+    {
+        return {$target}({$callArguments});
+    }
+PHP;
+        }
+
         if ($method['returnsVoid']) {
             return <<<PHP
     {$signature}
@@ -389,25 +469,6 @@ PHP;
         $ttlVar = $this->resolveCacheVariableName('$ttl', '$cacheTtl', $reserved);
         $tagVar = $this->resolveCacheVariableName('$tag', '$cacheTag', $reserved);
         $useClause = $closureUses !== '' ? " use ({$closureUses})" : '';
-
-        if ($method['returnsByRef']) {
-            $resultVar = $this->resolveCacheVariableName('$result', '$cacheResult', $reserved);
-
-            return <<<PHP
-    {$signature}
-    {
-        {$keyVar} = null; // TODO: fill key
-        {$ttlVar} = null;
-        {$tagVar} = null;
-
-        {$resultVar} = CacheManager::cache({$keyVar}, {$ttlVar}, {$tagVar}, function (){$useClause} {
-            return {$target}({$callArguments});
-        });
-
-        return {$resultVar};
-    }
-PHP;
-        }
 
         return <<<PHP
     {$signature}

@@ -375,7 +375,7 @@ PHP);
     $decoratorClass::clearStats();
 });
 
-it('avoids parameter shadowing for $key/$ttl/$tag, handles return-by-reference without notices, and resolves via container binding', function () {
+it('avoids parameter shadowing for $key/$ttl/$tag, preserves return-by-reference, and resolves via container binding', function () {
     $nsSuffix = 'Edge'.str_replace('.', '', uniqid('', true));
     config()->set('cach-repos.generator.namespaces', [
         'interfaces' => "Generated\\{$nsSuffix}\\Interfaces",
@@ -415,9 +415,7 @@ PHP);
         ->toContain('$cacheTtl = null;')
         ->toContain('$cacheTag = null;')
         ->toContain('return CacheManager::cache($cacheKey, $cacheTtl, $cacheTag, function () use ($key, $tag, $ttl)')
-        ->toContain('return $this->repository->findByKey($key, $tag, $ttl);')
-        ->toContain('$result = CacheManager::cache($key, $ttl, $tag, function ()')
-        ->toContain('return $result;');
+        ->toContain('return $this->repository->findByKey($key, $tag, $ttl);');
 
     $coreContent = str_replace(
         <<<'PHP'
@@ -437,11 +435,11 @@ PHP,
         return [$key, $tag, $ttl];
     }
 
+    private array $items = ['ok'];
+
     public function &getRef(): array
     {
-        $items = ['ok'];
-
-        return $items;
+        return $this->items;
     }
 PHP,
         File::get($corePath)
@@ -463,5 +461,60 @@ PHP,
         ->and($resolved->findByKey('site.name', 'config', 120))->toBe(['site.name', 'config', 120]);
 
     $ref = &$resolved->getRef();
-    expect($ref)->toBe(['ok']);
+    $ref[] = 'updated';
+
+    expect($resolved->getRef())->toBe(['ok', 'updated']);
 });
+
+it('includes inherited methods when generating and refreshing repositories', function (bool $refresh) {
+    $this->artisan('make:repo', ['name' => 'Report', '--all' => $refresh, '--interface' => ! $refresh])
+        ->assertSuccessful();
+
+    $interfaces = $this->tempRoot.'/Repositories/Interfaces';
+    File::put($interfaces.'/Readable.php', <<<'PHP'
+<?php
+
+namespace App\Repositories\Interfaces;
+
+interface Readable
+{
+    public function find(int $id): ?array;
+
+    public function count(): int;
+}
+PHP);
+    File::put($interfaces.'/ReportsInterface.php', <<<'PHP'
+<?php
+
+namespace App\Repositories\Interfaces;
+
+use App\Repositories\Interfaces\Readable as ParentContract;
+use Illuminate\Contracts\Support\Arrayable;
+
+interface ReportsInterface extends ParentContract, Exportable, Arrayable, \IteratorAggregate
+{
+    public function find(int $id): array;
+}
+
+interface Exportable extends Readable
+{
+    public function export(): string;
+}
+PHP);
+
+    $options = $refresh ? ['--refresh' => true] : ['--core' => true, '--cached' => true];
+    $this->artisan('make:repo', ['name' => 'Report', ...$options])->assertSuccessful();
+
+    foreach (['Core/ReportsRepository.php', 'Decorators/CachedReports.php'] as $file) {
+        $source = File::get($this->tempRoot.'/Repositories/'.$file);
+        expect($source)->toContain(
+            'public function find(int $id): array',
+            'public function count(): int',
+            'public function export(): string',
+            'public function toArray()',
+            'public function getIterator(): \Traversable',
+        );
+        expect(substr_count($source, 'public function find('))->toBe(1);
+        expect(substr_count($source, 'public function count('))->toBe(1);
+    }
+})->with(['generation' => false, 'refresh' => true]);

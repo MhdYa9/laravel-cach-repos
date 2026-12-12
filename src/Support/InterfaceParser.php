@@ -2,6 +2,8 @@
 
 namespace MhdYa9\LaravelCachRepos\Support;
 
+use RuntimeException;
+
 final class InterfaceParser
 {
     private const BUILTIN_TYPES = [
@@ -40,17 +42,66 @@ final class InterfaceParser
      */
     public function parseInterface(string $code): array
     {
+        $methods = array_column($this->parseDeclarations($code), 'methods');
+
+        return array_merge(...$methods);
+    }
+
+    /**
+     * Read the requested interface and its parents from source, preferring the nearest declaration.
+     *
+     * @param  callable(string): ?string  $resolveSource
+     * @return list<array{name: string, signature: string, callArguments: string, closureUses: string, paramNames: list<string>, returnsVoid: bool, returnsByRef: bool, isStatic: bool}>
+     */
+    public function parseHierarchy(string $code, string $interface, callable $resolveSource): array
+    {
+        $declarations = $this->parseDeclarations($code);
+        $pending = [$interface];
+        $visited = [];
+        $methods = [];
+
+        for ($index = 0; $index < count($pending); $index++) {
+            $name = $pending[$index];
+            $key = strtolower($name);
+            if (isset($visited[$key])) {
+                continue;
+            }
+            $visited[$key] = true;
+
+            if (! isset($declarations[$key])) {
+                $source = $resolveSource($name);
+                if ($source !== null) {
+                    $declarations += $this->parseDeclarations($source);
+                }
+            }
+
+            $declaration = $declarations[$key] ?? throw new RuntimeException("Could not read source for interface {$name}.");
+            array_push($pending, ...$declaration['parents']);
+
+            foreach ($declaration['methods'] as $method) {
+                $methods[strtolower($method['name'])] ??= $method;
+            }
+        }
+
+        return array_values($methods);
+    }
+
+    /**
+     * @return array<string, array{parents: list<string>, methods: list<array{name: string, signature: string, callArguments: string, closureUses: string, paramNames: list<string>, returnsVoid: bool, returnsByRef: bool, isStatic: bool}>}>
+     */
+    private function parseDeclarations(string $code): array
+    {
         $tokens = $this->tokenize($code);
         $count = count($tokens);
 
         $namespace = '';
         /** @var array<string, string> $imports */
         $imports = [];
-        $methods = [];
+        $declarations = [];
 
         $braceDepth = 0;
         $namespaceBraceDepth = 0;
-        $inInterface = false;
+        $interface = null;
         $interfaceBraceDepth = 0;
         $isStatic = false;
 
@@ -77,9 +128,9 @@ final class InterfaceParser
             if ($token['text'] === '}') {
                 $braceDepth--;
                 $isStatic = false;
-                if ($inInterface && $braceDepth < $interfaceBraceDepth) {
-                    $inInterface = false;
-                } elseif (! $inInterface && $namespaceBraceDepth > 0 && $braceDepth < $namespaceBraceDepth) {
+                if ($interface !== null && $braceDepth < $interfaceBraceDepth) {
+                    $interface = null;
+                } elseif ($interface === null && $namespaceBraceDepth > 0 && $braceDepth < $namespaceBraceDepth) {
                     $namespaceBraceDepth = max(0, $braceDepth);
                     $namespace = '';
                     $imports = [];
@@ -94,7 +145,7 @@ final class InterfaceParser
                 continue;
             }
 
-            if (! $inInterface && $braceDepth === $namespaceBraceDepth && $token['id'] === T_NAMESPACE) {
+            if ($interface === null && $braceDepth === $namespaceBraceDepth && $token['id'] === T_NAMESPACE) {
                 [$namespace, $i, $endedWithBrace] = $this->readNamespace($tokens, $i + 1);
                 $imports = [];
                 if ($endedWithBrace) {
@@ -105,7 +156,7 @@ final class InterfaceParser
                 continue;
             }
 
-            if (! $inInterface && $braceDepth === $namespaceBraceDepth && $token['id'] === T_USE) {
+            if ($interface === null && $braceDepth === $namespaceBraceDepth && $token['id'] === T_USE) {
                 $nextAfterUse = $this->findNextNonTrivia($tokens, $i + 1);
                 if ($nextAfterUse !== null && $tokens[$nextAfterUse]['text'] !== '(') {
                     [$parsedImports, $i] = $this->readUseStatement($tokens, $i + 1);
@@ -115,7 +166,7 @@ final class InterfaceParser
                 }
             }
 
-            if (! $inInterface && $token['id'] === T_INTERFACE) {
+            if ($interface === null && $token['id'] === T_INTERFACE) {
                 $prevIndex = $this->findPreviousNonTrivia($tokens, $i - 1);
                 if ($prevIndex !== null && $tokens[$prevIndex]['id'] === T_DOUBLE_COLON) {
                     continue;
@@ -125,7 +176,11 @@ final class InterfaceParser
                 if ($nextIndex !== null && $tokens[$nextIndex]['id'] === T_STRING) {
                     $bodyOpen = $this->findNextTokenWithText($tokens, $nextIndex + 1, '{');
                     if ($bodyOpen !== null) {
-                        $inInterface = true;
+                        $interface = strtolower(ltrim($namespace.'\\'.$tokens[$nextIndex]['text'], '\\'));
+                        $declarations[$interface] = [
+                            'parents' => $this->parseParentNames($tokens, $nextIndex + 1, $bodyOpen, $namespace, $imports),
+                            'methods' => [],
+                        ];
                         $isStatic = false;
                         $braceDepth++;
                         $interfaceBraceDepth = $braceDepth;
@@ -136,7 +191,7 @@ final class InterfaceParser
                 continue;
             }
 
-            if ($inInterface && $braceDepth === $interfaceBraceDepth) {
+            if ($interface !== null && $braceDepth === $interfaceBraceDepth) {
                 if ($token['id'] === T_STATIC) {
                     $isStatic = true;
 
@@ -172,7 +227,7 @@ final class InterfaceParser
                     $staticModifier = $methodIsStatic ? 'static ' : '';
                     $refModifier = $methodInfo['returnsByRef'] ? '&' : '';
 
-                    $methods[] = [
+                    $declarations[$interface]['methods'][] = [
                         'name' => $methodName,
                         'signature' => sprintf(
                             'public %sfunction %s%s(%s)%s',
@@ -195,7 +250,25 @@ final class InterfaceParser
             }
         }
 
-        return $methods;
+        return $declarations;
+    }
+
+    /**
+     * @param  list<array{id: int|string, text: string, offset: int}>  $tokens
+     * @param  array<string, string>  $imports
+     * @return list<string>
+     */
+    private function parseParentNames(array $tokens, int $start, int $end, string $namespace, array $imports): array
+    {
+        $parents = [];
+        for ($index = $start; $index < $end; $index++) {
+            $token = $tokens[$index];
+            if (in_array($token['id'], [T_STRING, T_NAME_QUALIFIED, T_NAME_FULLY_QUALIFIED, T_NAME_RELATIVE], true)) {
+                $parents[] = ltrim($this->resolveTypeName($token['text'], $namespace, $imports), '\\');
+            }
+        }
+
+        return $parents;
     }
 
     /**
